@@ -4,6 +4,7 @@
  */
 
 import { trackEvent } from './analytics.js';
+import { parseNumericValue } from './utils.js';
 import { setQuery, addListener, getQuery } from './queryState.js';
 
 // Tree layout constants
@@ -1074,18 +1075,8 @@ function isExchangeOperator(name) {
  * Parse time string to microseconds for calculations
  */
 function parseTimeToMicroseconds(timeStr) {
-  if (!timeStr || timeStr === 'N/A') return 0;
-  
-  const str = String(timeStr).toLowerCase();
-  const value = parseFloat(str);
-  if (isNaN(value)) return 0;
-  
-  if (str.includes('ms')) return value * 1000;
-  if (str.includes('us')) return value;
-  if (str.includes('ns')) return value / 1000;
-  if (str.includes('s') && !str.includes('us') && !str.includes('ns') && !str.includes('ms')) return value * 1000000;
-  
-  return value;
+  // parseNumericValue sums every <number><unit> token ("1s418ms", "1m43s") and returns seconds
+  return parseNumericValue(timeStr) * 1e6;
 }
 
 /**

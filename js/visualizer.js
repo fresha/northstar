@@ -1215,11 +1215,21 @@ function getExchangeMetrics(metricsData) {
  * - EXCHANGE: OperatorTotalTime (source + sink) + NetworkTime
  * - JOIN: OperatorTotalTime (probe + build)
  * - Others: OperatorTotalTime
+ *
+ * StarRocks merges a pipeline's drivers into one profile entry: a time metric holds the average over drivers and
+ * __MAX_OF_<metric> the busiest driver. With max = true each metric is read from its __MAX_OF_ counterpart, falling
+ * back to the plain value where the profile has none (one driver). The busiest driver may differ per operator, so
+ * the max of a node with several operators is an upper bound.
+ * Returns microseconds.
  */
-function getNodeTotalTime(metricsData) {
+function getNodeTimeUs(metricsData, max = false) {
   if (!metricsData || !metricsData.instances || metricsData.instances.length === 0) {
-    return null;
+    return 0;
   }
+
+  const read = (metrics, key) => parseTimeToMicroseconds(
+    max && metrics[`__MAX_OF_${key}`] !== undefined ? metrics[`__MAX_OF_${key}`] : metrics[key]
+  );
 
   let totalUs = 0;
 
@@ -1229,26 +1239,47 @@ function getNodeTotalTime(metricsData) {
     const unique = inst.metrics?.UniqueMetrics || {};
 
     // Add OperatorTotalTime for all operators
-    if (common.OperatorTotalTime) {
-      totalUs += parseTimeToMicroseconds(common.OperatorTotalTime);
-    }
+    totalUs += read(common, 'OperatorTotalTime');
 
     // Add ScanTime for SCAN operators
-    if (opName.includes('SCAN') && unique.ScanTime) {
-      totalUs += parseTimeToMicroseconds(unique.ScanTime);
+    if (opName.includes('SCAN')) {
+      totalUs += read(unique, 'ScanTime');
     }
 
     // Add NetworkTime for EXCHANGE_SINK operators
-    if (opName === 'EXCHANGE_SINK' && unique.NetworkTime) {
-      totalUs += parseTimeToMicroseconds(unique.NetworkTime);
+    if (opName === 'EXCHANGE_SINK') {
+      totalUs += read(unique, 'NetworkTime');
     }
   }
 
-  return totalUs > 0 ? formatMicroseconds(totalUs) : null;
+  return totalUs;
 }
 
 /**
- * Calculate operator rankings by total time
+ * Average time for a node, formatted; null without timing data
+ */
+function getNodeTotalTime(metricsData) {
+  const totalUs = getNodeTimeUs(metricsData);
+  return totalUs > 0 ? formatMicroseconds(totalUs) : null;
+}
+
+// A node is skewed when its busiest driver takes at least SKEW_RATIO times the average, and long enough to matter
+const SKEW_RATIO = 2;
+const SKEW_MIN_US = 100000;
+
+/**
+ * Average and busiest-driver time for a node, and how skewed its drivers are; null without timing data
+ */
+function getNodeTiming(metricsData) {
+  const avgUs = getNodeTimeUs(metricsData);
+  if (avgUs <= 0) return null;
+  const maxUs = Math.max(getNodeTimeUs(metricsData, true), avgUs);
+  const skew = maxUs / avgUs;
+  return { avgUs, maxUs, skew, isSkewed: skew >= SKEW_RATIO && maxUs >= SKEW_MIN_US };
+}
+
+/**
+ * Calculate operator rankings by busiest-driver time
  * Returns array of operators sorted by time descending
  */
 function calculateOperatorRankings(graph) {
@@ -1257,19 +1288,19 @@ function calculateOperatorRankings(graph) {
   for (const [id, node] of Object.entries(graph)) {
     if (!node.metrics) continue;
 
-    const timeStr = getNodeTotalTime(node.metrics);
-    if (!timeStr) continue;
+    const timing = getNodeTiming(node.metrics);
+    if (!timing) continue;
 
-    const timeMicros = parseTimeToMicroseconds(timeStr);
-
-    if (timeMicros > 0) {
-      operators.push({
-        id: id,
-        name: node.name,
-        timeStr: timeStr,
-        timeMicros: timeMicros
-      });
-    }
+    // ranked by the busiest driver: the slowest driver of a pipeline is what the query waits for
+    operators.push({
+      id: id,
+      name: node.name,
+      timeStr: formatMicroseconds(timing.maxUs),
+      timeMicros: timing.maxUs,
+      avgStr: formatMicroseconds(timing.avgUs),
+      skew: timing.skew,
+      isSkewed: timing.isSkewed
+    });
   }
 
   // Sort descending by time
@@ -1306,12 +1337,14 @@ function renderSlowestPanel(operators) {
       .replace(/HASH /gi, '');
 
     return `
-      <div class="slowest-row ${rowClass}" data-node-id="${op.id}">
+      <div class="slowest-row ${rowClass}" data-node-id="${op.id}"
+           title="${op.name}: busiest driver ${op.timeStr}, average ${op.avgStr} (${op.skew.toFixed(1)}×)">
         <span class="slowest-rank ${rankClass}">#${rank}</span>
-        <span class="slowest-name" title="${op.name}">${shortName}</span>
+        <span class="slowest-name">${shortName}</span>
         <span class="slowest-node-id">${op.id}</span>
         <div class="slowest-time-bar"><div class="slowest-time-bar-fill" style="width: ${barWidth}%"></div></div>
         <span class="slowest-time">${op.timeStr}</span>
+        <span class="slowest-skew ${op.isSkewed ? 'skewed' : ''}">${op.skew >= 1.05 ? op.skew.toFixed(1) + '×' : ''}</span>
       </div>
     `;
   }).join('');
@@ -2595,7 +2628,7 @@ function renderTreeWithSVG(layout, graph) {
     const displayName = node.name.length > 18 ? node.name.substring(0, 16) + '...' : node.name;
     const hasMetrics = hasExpandableMetrics(node);
     const metricsDropdown = buildMetricsDropdown(node);
-    const totalTime = node.metrics ? getNodeTotalTime(node.metrics) : null;
+    const timing = node.metrics ? getNodeTiming(node.metrics) : null;
 
     // Store position for minimap
     currentNodePositions[id] = {
@@ -2616,9 +2649,15 @@ function renderTreeWithSVG(layout, graph) {
     `;
 
     // Build time display
-    const timeDisplay = totalTime
-      ? `<div class="node-time" style="font-size:10px;margin-top:2px;font-weight:500;">⏱ ${totalTime}</div>`
-      : '';
+    // the average over drivers, and the busiest driver where it stands out
+    let timeDisplay = '';
+    if (timing) {
+      const avgStr = formatMicroseconds(timing.avgUs);
+      const maxStr = formatMicroseconds(timing.maxUs);
+      const maxPart = timing.isSkewed ? ` · <span class="node-time-max">max ${maxStr}</span>` : '';
+      timeDisplay = `<div class="node-time" style="font-size:10px;margin-top:2px;font-weight:500;"
+        title="average over drivers ${avgStr}, busiest driver ${maxStr} (${timing.skew.toFixed(1)}×)">⏱ ${avgStr}${maxPart}</div>`;
+    }
 
     // Build table name display for scan operators
     let tableDisplay = '';

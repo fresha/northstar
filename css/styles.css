@@ -3918,7 +3918,7 @@ input[type="range"] {
 /* Compact operator row style - matches Overview tab */
 .slowest-row {
   display: grid;
-  grid-template-columns: 28px 1fr 44px 60px 52px;
+  grid-template-columns: 28px 1fr 36px 44px 52px 34px;
   align-items: center;
   padding: 6px 12px;
   cursor: pointer;
@@ -4010,5 +4010,20 @@ input[type="range"] {
   font-family: 'JetBrains Mono', monospace;
   text-align: right;
   white-space: nowrap;
+}
+
+/* busiest driver over the average; highlighted when the drivers are skewed */
+.slowest-skew {
+  font-size: 0.65rem;
+  font-family: 'JetBrains Mono', monospace;
+  text-align: right;
+  white-space: nowrap;
+  color: var(--text-secondary);
+}
+
+.slowest-skew.skewed,
+.node-time-max {
+  color: var(--warning);
+  font-weight: 600;
 }
 
